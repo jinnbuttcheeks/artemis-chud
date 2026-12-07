@@ -280,6 +280,9 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
 
         pcGridAdapter = new PcGridAdapter(this, PreferenceConfiguration.readPreferences(this));
 
+        // artemis-chud: look for a newer signed release (at most every six hours).
+        com.limelight.utils.ChudUpdater.checkOnLaunch(this);
+
         initializeViews();
     }
 

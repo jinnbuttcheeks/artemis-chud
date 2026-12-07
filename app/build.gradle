@@ -11,8 +11,12 @@ android {
         minSdk 21
         targetSdk 34
 
-        versionName "20.2.6-chud.1"
-        versionCode = 57
+        // artemis-chud: CI passes CHUD_BUILD_NUMBER (the workflow's run number) so every release
+        // has a higher versionCode than the one before and installs over it as an update.
+        // versionCode = upstream versionCode * 10000 + build number. Local builds use 0.
+        def chudBuild = (System.getenv("CHUD_BUILD_NUMBER") ?: "0").toInteger()
+        versionName "20.2.6-" + (System.getenv("CHUD_VERSION_LABEL") ?: "chud-dev")
+        versionCode = 57 * 10000 + chudBuild
 
         // Generate native debug symbols to allow Google Play to symbolicate our native crashes
         ndk.debugSymbolLevel = 'FULL'
@@ -111,6 +115,8 @@ android {
         debug {
             // artemis-chud: own application ID so it installs beside stock Artemis.
             applicationIdSuffix ".chuddebug"
+            // Debug builds never update themselves: releases are signed with another key.
+            buildConfigField "boolean", "CHUD_UPDATER", "false"
             resValue "string", "app_label", "Chud Debug"
             resValue "string", "app_label_root", "Chud Debug (Root)"
             resValue "string", "app_label_game", "Chud Debug (Game)"
@@ -153,6 +159,8 @@ android {
             // its own application ID (com.limelight.chud), as the note above asks, so it
             // installs beside Artemis instead of clashing with it.
             applicationIdSuffix ".chud"
+            // In-app updater (utils/ChudUpdater): on for release builds of com.limelight.chud.
+            buildConfigField "boolean", "CHUD_UPDATER", "true"
             resValue "string", "app_label", "Artemis Chud"
             resValue "string", "app_label_root", "Artemis Chud (Root)"
             resValue "string", "app_label_game", "Artemis Chud (Game)"

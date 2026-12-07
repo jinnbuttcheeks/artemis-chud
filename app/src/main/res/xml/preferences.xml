@@ -1015,6 +1015,12 @@
             android:title="@string/title_debug_info"
             app:iconSpaceReserved="false" />
 
+        <com.limelight.preferences.UpdateCheckPreference
+            android:key="chud_check_updates"
+            android:summary="@string/summary_chud_check_updates"
+            android:title="@string/title_chud_check_updates"
+            app:iconSpaceReserved="false" />
+
         <com.limelight.preferences.WebLauncherPreference
             url="https://github.com/ClassicOldSong/moonlight-android/releases"
             android:key="option_software_release"

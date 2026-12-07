@@ -42,6 +42,20 @@ jobs:
           echo "$CHUD_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/chud-release.p12"
           echo "CHUD_KEYSTORE_FILE=$RUNNER_TEMP/chud-release.p12" >> "$GITHUB_ENV"
 
+      - name: Name this build
+        run: |
+          set -euo pipefail
+          sha7="${GITHUB_SHA::7}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            label="${GITHUB_REF_NAME}"
+          else
+            label="test-$(echo "${GITHUB_REF_NAME}" | tr '/' '-')-${sha7}"
+          fi
+          # The run number only grows, so each build's versionCode is higher than the last
+          # and the in-app updater can install it over the previous one.
+          echo "CHUD_VERSION_LABEL=$label" >> "$GITHUB_ENV"
+          echo "CHUD_BUILD_NUMBER=${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+
       - name: Build release APKs
         env:
           CHUD_KEYSTORE_PASSWORD: ${{ secrets.CHUD_KEYSTORE_PASSWORD }}
@@ -55,20 +69,27 @@ jobs:
         id: collect
         run: |
           set -euo pipefail
-          sha7="${GITHUB_SHA::7}"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            tag="${GITHUB_REF_NAME}"
-            label="${GITHUB_REF_NAME}"
-          else
-            branch="$(echo "${GITHUB_REF_NAME}" | tr '/' '-')"
-            tag="test-${branch}-${sha7}"
-            label="test-${branch}-${sha7}"
-          fi
+          label="${CHUD_VERSION_LABEL}"
+          tag="${label}"
+          aapt2="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/aapt2"
           mkdir -p out
+          apks="{}"
+          version_code=""
+          version_name=""
           for f in app/build/outputs/apk/nonRoot_game/release/*.apk; do
             abi="$(basename "$f" | sed -E 's/^app-nonRoot_game-(.*)-release\.apk$/\1/')"
-            cp "$f" "out/artemis-chud-${label}-${abi}.apk"
+            name="artemis-chud-${label}-${abi}.apk"
+            cp "$f" "out/$name"
+            apks="$(jq -c --arg abi "$abi" --arg name "$name" '. + {($abi): $name}' <<< "$apks")"
+            badging="$("$aapt2" dump badging "$f" | head -1)"
+            version_code="$(sed -E "s/.*versionCode='([0-9]+)'.*/\1/" <<< "$badging")"
+            version_name="$(sed -E "s/.*versionName='([^']*)'.*/\1/" <<< "$badging")"
           done
+          # update.json tells the in-app updater the new versionCode and which APK fits each ABI;
+          # it checks each download against SHA256SUMS.txt.
+          jq -n --argjson code "$version_code" --arg vname "$version_name" --arg tag "$tag" --argjson apks "$apks" \
+            '{versionCode: $code, versionName: $vname, tag: $tag, apks: $apks}' > out/update.json
+          cat out/update.json
           ls -l out
           (cd out && sha256sum *.apk > SHA256SUMS.txt)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -85,6 +106,14 @@ jobs:
         run: |
           set -euo pipefail
           notes="Not phone-tested. Built from ${GITHUB_SHA} (${GITHUB_REF_NAME}). Phones: use the arm64-v8a APK. Installs beside stock Artemis (app ID com.limelight.chud)."
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            # An annotated tag's message becomes the notes the in-app updater shows.
+            git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+            message="$(git tag -l --format='%(contents)' "${TAG}")"
+            if [ -n "$message" ]; then
+              notes="${message}"$'\n\n'"${notes}"
+            fi
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" out/* --clobber
           else

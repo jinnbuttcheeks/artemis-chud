@@ -743,4 +743,31 @@
 
     <string name="title_checkbox_full_screen">Enable Full Screen</string>
     <string name="summary_checkbox_full_screen">Hide system bars with immersive mode</string>
+
+    <!-- artemis-chud in-app updater -->
+    <string name="title_chud_check_updates">Check for Artemis Chud updates</string>
+    <string name="summary_chud_check_updates">Looks for a newer signed build on github.com/jinnbuttcheeks/artemis-chud and installs it over this one</string>
+    <string name="chud_update_available">Update available</string>
+    <string name="chud_update_versions">Installed: %1$s\nNew: %2$s</string>
+    <string name="chud_update_size">Download: %1$s</string>
+    <string name="chud_update_no_notes">No release notes.</string>
+    <string name="chud_update_install">Install</string>
+    <string name="chud_update_later">Later</string>
+    <string name="chud_update_checking">Checking for updates…</string>
+    <string name="chud_update_busy">An update check or download is already running</string>
+    <string name="chud_update_none">Artemis Chud is up to date</string>
+    <string name="chud_update_failed">Update failed: %1$s</string>
+    <string name="chud_update_release_only">Updates are only for the Artemis Chud release build</string>
+    <string name="chud_update_downloading">Downloading %1$s</string>
+    <string name="chud_update_bad_link">The update\'s download link isn\'t from Artemis Chud\'s releases</string>
+    <string name="chud_update_no_checksum">The release has no SHA-256 for this APK</string>
+    <string name="chud_update_checksum_mismatch">The download\'s SHA-256 doesn\'t match the release, so it was deleted</string>
+    <string name="chud_update_not_apk">The download isn\'t an app package</string>
+    <string name="chud_update_wrong_app">The download is for a different app</string>
+    <string name="chud_update_not_newer">The download isn\'t newer than the installed version</string>
+    <string name="chud_update_error_title">Update failed</string>
+    <string name="chud_update_allow_title">Allow app installs</string>
+    <string name="chud_update_allow_message">Android needs your permission for Artemis Chud to install its own updates. Open the setting, turn on \"Allow from this source\", come back and tap Install.</string>
+    <string name="chud_update_allow_open">Open setting</string>
+    <string name="chud_update_allow_still_off">Installs from Artemis Chud are still off</string>
 </resources>
