@@ -1,0 +1,93 @@
+name: Chud Android
+
+# Manual run on a branch -> signed test prerelease "test-<branch>-<sha7>" with direct APK downloads.
+# Tag push chud-v* -> signed prerelease for that tag. Nothing is ever marked "latest".
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'chud-v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chud-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode signing key
+        env:
+          CHUD_KEYSTORE_B64: ${{ secrets.CHUD_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$CHUD_KEYSTORE_B64" ]; then
+            echo "::error::Repository secret CHUD_KEYSTORE_B64 is missing; an unsigned APK can't be installed."
+            exit 1
+          fi
+          echo "$CHUD_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/chud-release.p12"
+          echo "CHUD_KEYSTORE_FILE=$RUNNER_TEMP/chud-release.p12" >> "$GITHUB_ENV"
+
+      - name: Build release APKs
+        env:
+          CHUD_KEYSTORE_PASSWORD: ${{ secrets.CHUD_KEYSTORE_PASSWORD }}
+          CHUD_KEY_ALIAS: ${{ secrets.CHUD_KEY_ALIAS }}
+          CHUD_KEY_PASSWORD: ${{ secrets.CHUD_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleNonRoot_gameRelease
+
+      - name: Collect APKs
+        id: collect
+        run: |
+          set -euo pipefail
+          sha7="${GITHUB_SHA::7}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+            label="${GITHUB_REF_NAME}"
+          else
+            branch="$(echo "${GITHUB_REF_NAME}" | tr '/' '-')"
+            tag="test-${branch}-${sha7}"
+            label="test-${branch}-${sha7}"
+          fi
+          mkdir -p out
+          for f in app/build/outputs/apk/nonRoot_game/release/*.apk; do
+            abi="$(basename "$f" | sed -E 's/^app-nonRoot_game-(.*)-release\.apk$/\1/')"
+            cp "$f" "out/artemis-chud-${label}-${abi}.apk"
+          done
+          ls -l out
+          (cd out && sha256sum *.apk > SHA256SUMS.txt)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: artemis-chud-apks
+          path: out/
+
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.collect.outputs.tag }}
+        run: |
+          set -euo pipefail
+          notes="Not phone-tested. Built from ${GITHUB_SHA} (${GITHUB_REF_NAME}). Phones: use the arm64-v8a APK. Installs beside stock Artemis (app ID com.limelight.chud)."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "$TAG" --notes "$notes"
+          fi

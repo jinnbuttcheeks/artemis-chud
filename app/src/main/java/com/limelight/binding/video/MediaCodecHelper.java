@@ -543,6 +543,10 @@ public class MediaCodecHelper {
     }
 
     public static boolean setDecoderLowLatencyOptions(MediaFormat videoFormat, MediaCodecInfo decoderInfo, boolean ultraLowLatency, int tryNumber) {
+        return setDecoderLowLatencyOptions(videoFormat, decoderInfo, ultraLowLatency, false, tryNumber);
+    }
+
+    public static boolean setDecoderLowLatencyOptions(MediaFormat videoFormat, MediaCodecInfo decoderInfo, boolean ultraLowLatency, boolean hdr, int tryNumber) {
         // Options here should be tried in the order of most to least risky. The decoder will use
         // the first MediaFormat that doesn't fail in configure().
 
@@ -568,7 +572,13 @@ public class MediaCodecHelper {
 
             // If this decoder officially supports FEATURE_LowLatency, we will just use that alone
             // for try 0. Otherwise, we'll include it as best effort with other options.
-            if (!ultraLowLatency && decoderSupportsAndroidRLowLatency(decoderInfo, videoFormat.getString(MediaFormat.KEY_MIME))) {
+            // artemis-chud: Qualcomm decoders that report FEATURE_LowLatency still decode
+            // much faster with the QTI vendor keys below (Artemis PR #590 measured about
+            // 10.9 ms -> 1 ms p50 on Snapdragon 8 Elite), so don't stop here for them.
+            // The configure() retry loop still falls back if a key is rejected.
+            if (!ultraLowLatency
+                    && !isDecoderInList(qualcommDecoderPrefixes, decoderInfo.getName())
+                    && decoderSupportsAndroidRLowLatency(decoderInfo, videoFormat.getString(MediaFormat.KEY_MIME))) {
                 return true;
             }
 
@@ -622,10 +632,10 @@ public class MediaCodecHelper {
                 //
                 // We will first try both, then try vendor.qti-ext-dec-low-latency.enable alone if that fails
                 if (tryNumber < 4) {
-                    // Adjust picture-order flag: 0 for OMX.qcom (disable reordering), 1 for C2.*
-                    boolean __isOmxQcom = decoderInfo.getName() != null &&
-                            decoderInfo.getName().toLowerCase(java.util.Locale.US).startsWith("omx.qcom");
-                    safeSet(videoFormat, "vendor.qti-ext-dec-picture-order.enable", __isOmxQcom ? 0 : 1);
+                    // picture-order = 1 outputs frames in decode order, so the decoder doesn't
+                    // hold a frame back for reordering. Upstream Moonlight sets 1 for all
+                    // Qualcomm decoders; the old 0 for OMX.qcom could cost a frame.
+                    safeSet(videoFormat, "vendor.qti-ext-dec-picture-order.enable", 1);
                     setNewOption = true;
                 }
                 if (tryNumber < 5) {
@@ -633,9 +643,14 @@ public class MediaCodecHelper {
 
                     //ALONSOJR1980 - CONFIRMED WORKING: Snapdragon Elite, SD8 gen 3, SD8 gen 2
                     //latency-wise, software fencing is the most important flag for latest Snapdragons
-                    videoFormat.setInteger("vendor.qti-ext-output-sw-fence-enable.value", 1); //Snapdragon 8 gen 2
-                    videoFormat.setInteger("vendor.qti-ext-output-fence.enable", 1); // Snapdragon 8s Gen 3 and Elite
-                    videoFormat.setInteger("vendor.qti-ext-output-fence.fence_type", 1); // Snapdragon 8s Gen 3 and ELite / 0 = none, 1 = sw, 2 = hw, 3 = hybrid. Best option = 1
+                    // artemis-chud: output fences are reported to break HDR10+ metadata
+                    // (moonlight-android PR #1593), so for HDR streams only use them when the
+                    // user turned Ultra Low Latency on.
+                    if (!hdr || ultraLowLatency) {
+                        videoFormat.setInteger("vendor.qti-ext-output-sw-fence-enable.value", 1); //Snapdragon 8 gen 2
+                        videoFormat.setInteger("vendor.qti-ext-output-fence.enable", 1); // Snapdragon 8s Gen 3 and Elite
+                        videoFormat.setInteger("vendor.qti-ext-output-fence.fence_type", 1); // Snapdragon 8s Gen 3 and ELite / 0 = none, 1 = sw, 2 = hw, 3 = hybrid. Best option = 1
+                    }
                     ////////////////////////////////////////////////////////////////////////////////
 
                     setNewOption = true;
