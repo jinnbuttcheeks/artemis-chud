@@ -552,6 +552,15 @@ public class MediaCodecHelper {
 
         boolean setNewOption = false;
 
+        // artemis-chud: MediaTek decoder that reports FEATURE_LowLatency, Ultra Low Latency
+        // off. It used to get KEY_LOW_LATENCY alone; it now also gets vdec-lowlatency,
+        // realtime priority and the vendor keys it advertises. Max operating rate stays off
+        // on this path: Moonlight V+ found that some c2.mtk decoders accept it and then
+        // miss SurfaceFlinger deadlines, building up seconds of display latency.
+        boolean mtkStandardLowLatency = !ultraLowLatency
+                && isDecoderInList(mtkDecoderPrefixes, decoderInfo.getName())
+                && decoderSupportsAndroidRLowLatency(decoderInfo, videoFormat.getString(MediaFormat.KEY_MIME));
+
 //derflacco
         // NVIDIA Tegra extra low-latency toggles
         if (isNvidiaDecoder(decoderInfo.getName())) {
@@ -576,8 +585,10 @@ public class MediaCodecHelper {
             // much faster with the QTI vendor keys below (Artemis PR #590 measured about
             // 10.9 ms -> 1 ms p50 on Snapdragon 8 Elite), so don't stop here for them.
             // The configure() retry loop still falls back if a key is rejected.
+            // MediaTek decoders don't stop here either (see mtkStandardLowLatency above).
             if (!ultraLowLatency
                     && !isDecoderInList(qualcommDecoderPrefixes, decoderInfo.getName())
+                    && !isDecoderInList(mtkDecoderPrefixes, decoderInfo.getName())
                     && decoderSupportsAndroidRLowLatency(decoderInfo, videoFormat.getString(MediaFormat.KEY_MIME))) {
                 return true;
             }
@@ -605,7 +616,7 @@ public class MediaCodecHelper {
         }
 
         if (tryNumber < 3) {
-            if (MediaCodecHelper.decoderSupportsMaxOperatingRate(decoderInfo.getName())) {
+            if (!mtkStandardLowLatency && MediaCodecHelper.decoderSupportsMaxOperatingRate(decoderInfo.getName())) {
                 videoFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
                 setNewOption = true;
             }
@@ -697,10 +708,16 @@ public class MediaCodecHelper {
                     safeSet(videoFormat, "vendor.mtk.vdec.frame-drop.policy", 0);
 
                     // Standard Android hints
-                    safeSet(videoFormat, MediaFormat.KEY_OPERATING_RATE, (int) Short.MAX_VALUE);
+                    if (!mtkStandardLowLatency) {
+                        safeSet(videoFormat, MediaFormat.KEY_OPERATING_RATE, (int) Short.MAX_VALUE);
+                    }
                     safeSet(videoFormat, MediaFormat.KEY_PRIORITY, 0);
+
+                    // Only report a new option while we still add some. This used to be
+                    // set on every try, so the configure() retry loop never reached its
+                    // last attempt (and never gave up) on MediaTek decoders.
+                    setNewOption = true;
                 }
-                setNewOption = true;
             }
 
             else if (isDecoderInList(kirinDecoderPrefixes, decoderInfo.getName())) {
@@ -1168,6 +1185,64 @@ public class MediaCodecHelper {
         return false;
     }
 
+
+    // Vendor parameters the codec instance advertises, or null when that can't be known
+    // (before Android 12, or the codec doesn't answer).
+    public static List<String> getSupportedVendorParameters(MediaCodec codec) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                return codec.getSupportedVendorParameters();
+            } catch (Exception e) {
+                // Tolerate buggy codecs
+                e.printStackTrace();
+            }
+        }
+        return null;
+    }
+
+    // Some codecs list a vendor parameter by its full key and some by the parameter name
+    // without the field, so accept both.
+    static boolean isVendorKeyAdvertised(String key, List<String> supportedVendorParams) {
+        String k = key.toLowerCase(Locale.US);
+        for (String param : supportedVendorParams) {
+            String p = param.toLowerCase(Locale.US);
+            if (k.equals(p) || k.startsWith(p + ".")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // artemis-chud: most of the vendor.mtk.* keys above come from community forks and are
+    // undocumented. For MediaTek decoders, drop every vendor.* key the codec does not
+    // advertise, so only keys it really knows reach configure(). When the codec advertises
+    // nothing (older Android, OMX decoders), the format is left as it is.
+    // Returns the keys that were dropped.
+    public static List<String> dropUnadvertisedVendorKeys(String decoderName, MediaFormat format, List<String> supportedVendorParams) {
+        List<String> dropped = new LinkedList<>();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                || supportedVendorParams == null || supportedVendorParams.isEmpty()
+                || !isDecoderInList(mtkDecoderPrefixes, decoderName)) {
+            return dropped;
+        }
+
+        try {
+            for (String key : new LinkedList<>(format.getKeys())) {
+                if (key.startsWith("vendor.") && !isVendorKeyAdvertised(key, supportedVendorParams)) {
+                    format.removeKey(key);
+                    dropped.add(key);
+                }
+            }
+        } catch (Exception e) {
+            // Leave the rest of the format alone
+            e.printStackTrace();
+        }
+
+        if (!dropped.isEmpty()) {
+            LimeLog.info("Dropped " + dropped.size() + " vendor keys " + decoderName + " does not advertise: " + dropped);
+        }
+        return dropped;
+    }
 
     // --- Helpers to safely set vendor-specific flags without crashing ---
 

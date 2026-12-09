@@ -1,5 +1,7 @@
 package com.limelight.binding.video;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -57,8 +59,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     // Decode latency tracking: map PTS(us) -> enqueue time (ns)
     private final LongSparseArray<Long> enqueueNsByPtsUs = new LongSparseArray<>();
 
-    // When preferLowerDelays=true we use this configurable timeout (µs) for output dequeue.
-// When preferLowerDelays=false we force 0µs (non-blocking, latest-frame rendering).
+    // Timeout (µs) for the blocking output dequeue that waits for the next decoded frame.
+    // It only bounds how long the render thread sleeps while the decoder has nothing ready.
+    // Once a frame is out, draining to the newest frame never waits (0 µs).
     private volatile int preferLowerDelaysTimeoutUs = 2000;
     public void setPreferLowerDelaysTimeoutUs(int us) { this.preferLowerDelaysTimeoutUs = Math.max(0, us); }
 
@@ -80,8 +83,71 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     }
     private int getOutputDequeueTimeoutUs(){ return preferLowerDelays ? Math.max(250, preferLowerDelaysTimeoutUs) : preferLowerDelaysTimeoutUs; }
 
+    // Render time: from a frame leaving the decoder to the time MediaCodec reports it as
+    // rendered (OnFrameRenderedListener). Kept apart from decode time (enqueue->dequeue).
+    // Fixed arrays, so nothing is allocated per frame.
+    private static final int RENDER_PENDING_SLOTS = 32;
+    private static final int RENDER_TIME_SAMPLES = 256;
+    private final Object renderTimeLock = new Object();
+    private final long[] renderPendingPtsUs = new long[RENDER_PENDING_SLOTS];
+    private final long[] renderPendingOutNs = new long[RENDER_PENDING_SLOTS]; // 0 = free slot
+    private int renderPendingNext;
+    private final long[] renderTimeSamplesNs = new long[RENDER_TIME_SAMPLES];
+    private int renderTimeSampleNext;
+    private int renderTimeSampleCount;
+
+    // Render/Choreographer side: a frame came out of the decoder and is about to be shown
+    private void noteFrameOutput(long presentationTimeUs, long nowNs) {
+        synchronized (renderTimeLock) {
+            renderPendingPtsUs[renderPendingNext] = presentationTimeUs;
+            renderPendingOutNs[renderPendingNext] = nowNs;
+            renderPendingNext = (renderPendingNext + 1) % RENDER_PENDING_SLOTS;
+        }
+    }
+
+    // OnFrameRenderedListener side
+    private void noteFrameRendered(long presentationTimeUs, long renderTimeNanos) {
+        synchronized (renderTimeLock) {
+            for (int i = 0; i < RENDER_PENDING_SLOTS; i++) {
+                if (renderPendingOutNs[i] != 0 && renderPendingPtsUs[i] == presentationTimeUs) {
+                    long deltaNs = renderTimeNanos - renderPendingOutNs[i];
+                    renderPendingOutNs[i] = 0;
+                    if (deltaNs >= 0 && deltaNs < 1_000_000_000L) {
+                        renderTimeSamplesNs[renderTimeSampleNext] = deltaNs;
+                        renderTimeSampleNext = (renderTimeSampleNext + 1) % RENDER_TIME_SAMPLES;
+                        if (renderTimeSampleCount < RENDER_TIME_SAMPLES) {
+                            renderTimeSampleCount++;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // Returns e.g. "p50 4.1 ms / p95 8.3 ms" for the frames rendered since the last call,
+    // or null when the decoder reported none. Called about once a second for the overlay.
+    private String takeRenderTimeText() {
+        long[] sorted;
+        synchronized (renderTimeLock) {
+            if (renderTimeSampleCount == 0) {
+                return null;
+            }
+            sorted = Arrays.copyOf(renderTimeSamplesNs, renderTimeSampleCount);
+            renderTimeSampleCount = 0;
+            renderTimeSampleNext = 0;
+        }
+        Arrays.sort(sorted);
+        float p50Ms = sorted[(sorted.length - 1) / 2] / 1000000f;
+        float p95Ms = sorted[(int) ((sorted.length - 1) * 0.95f)] / 1000000f;
+        return String.format("p50 %.1f ms / p95 %.1f ms", p50Ms, p95Ms);
+    }
+
     // Update stats using real decode time: enqueue->dequeue, instead of uptime - PTS
     private void updateDecodeLatencyStats(long presentationTimeUs) {
+        final long nowNs = System.nanoTime();
+        noteFrameOutput(presentationTimeUs, nowNs);
+
         // The map is written by the input thread and read here on the render thread,
         // and LongSparseArray is not thread-safe, so guard it. PTS only goes up, so
         // when a frame comes out we also drop every older entry (frames the decoder
@@ -97,7 +163,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
         }
         if (enqNs != null) {
-            long decMs = (System.nanoTime() - enqNs) / 1_000_000L;
+            long decMs = (nowNs - enqNs) / 1_000_000L;
             if (decMs >= 0 && decMs < 1000) {
                 activeWindowVideoStats.decoderTimeMs += decMs;
                 if (!USE_FRAME_RENDER_TIME) {
@@ -150,6 +216,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private String glRenderer;
     private boolean foreground = true;
     private PerfOverlayListener perfListener;
+
+    // One-line result of the last decoder configure, shown in the performance overlay
+    private volatile String decoderDumpSummary;
 
     private static final int CR_MAX_TRIES = 10;
     private static final int CR_RECOVERY_TYPE_NONE = 0;
@@ -621,8 +690,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         videoDecoder.configure(format, renderTarget, null, 0);
 
-        try { applySurfaceFrameRate(renderTarget, exactFrameRate); } catch (Throwable ignored) {}
-
         try {
             MediaCodecInfo __info = (android.os.Build.VERSION.SDK_INT >= 21) ? videoDecoder.getCodecInfo() : null;
             String __name = (__info != null) ? __info.getName() : "<unknown>";
@@ -669,8 +736,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     private boolean tryConfigureDecoder(MediaCodecInfo selectedDecoderInfo, MediaFormat format, boolean throwOnCodecError) {
         boolean configured = false;
+        List<String> supportedVendorParams = null;
+        List<String> droppedVendorKeys = null;
         try {
             videoDecoder = MediaCodec.createByCodecName(selectedDecoderInfo.getName());
+            supportedVendorParams = MediaCodecHelper.getSupportedVendorParameters(videoDecoder);
+            droppedVendorKeys = MediaCodecHelper.dropUnadvertisedVendorKeys(selectedDecoderInfo.getName(), format,
+                    supportedVendorParams);
             configureAndStartDecoder(format);
             LimeLog.info("Using codec " + selectedDecoderInfo.getName() + " for hardware decoding " + format.getString(MediaFormat.KEY_MIME));
             configured = true;
@@ -690,12 +762,85 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 throw new RuntimeException(e);
             }
         } finally {
+            dumpDecoderSettings(selectedDecoderInfo, format, supportedVendorParams, droppedVendorKeys, configured);
             if (!configured && videoDecoder != null) {
                 videoDecoder.release();
                 videoDecoder = null;
             }
         }
         return configured;
+    }
+
+    // artemis-chud: record what the decoder supports and which vendor keys it was given.
+    // Goes to the log, to the performance overlay (one line) and to decoder-dump.txt in the
+    // app's external files directory, so it can be read without adb. The file holds the
+    // last configure attempt of the session.
+    private void dumpDecoderSettings(MediaCodecInfo decoderInfo, MediaFormat format,
+                                     List<String> supportedVendorParams, List<String> droppedVendorKeys,
+                                     boolean configured) {
+        try {
+            boolean lowLatencyFeature = false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    lowLatencyFeature = decoderInfo.getCapabilitiesForType(format.getString(MediaFormat.KEY_MIME))
+                            .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency);
+                } catch (Exception ignored) {
+                    // Tolerate buggy codecs
+                }
+            }
+
+            int dropped = droppedVendorKeys != null ? droppedVendorKeys.size() : 0;
+            ArrayList<String> appliedVendorKeys = new ArrayList<>();
+            String vendorKeys = "n/a";
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                for (String key : format.getKeys()) {
+                    if (key.startsWith("vendor.")) {
+                        appliedVendorKeys.add(key);
+                    }
+                }
+                vendorKeys = appliedVendorKeys.size() + "/" + (appliedVendorKeys.size() + dropped) + " applied";
+            }
+
+            String summary = "LL feature: " + (lowLatencyFeature ? "yes" : "no") + " | vendor keys: " + vendorKeys;
+            if (configured) {
+                decoderDumpSummary = summary;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("Decoder: ").append(decoderInfo.getName()).append(" | ").append(summary).append('\n');
+            sb.append("Configure: ").append(configured ? "ok" : "failed").append('\n');
+            sb.append("Android API: ").append(Build.VERSION.SDK_INT).append('\n');
+            sb.append("Format: ").append(format).append('\n');
+            sb.append("Vendor keys applied: ").append(appliedVendorKeys).append('\n');
+            sb.append("Vendor keys skipped (not advertised): ")
+                    .append(droppedVendorKeys != null ? droppedVendorKeys.toString() : "[]").append('\n');
+            if (supportedVendorParams == null) {
+                sb.append("Supported vendor parameters: not available\n");
+            }
+            else {
+                sb.append("Supported vendor parameters (").append(supportedVendorParams.size()).append("):\n");
+                for (String param : supportedVendorParams) {
+                    sb.append("  ").append(param).append('\n');
+                }
+            }
+
+            String dump = sb.toString();
+            for (String line : dump.split("\n")) {
+                LimeLog.info("Decoder dump: " + line);
+            }
+
+            File dir = context.getExternalFilesDir(null);
+            if (dir != null) {
+                FileOutputStream out = new FileOutputStream(new File(dir, "decoder-dump.txt"));
+                try {
+                    out.write(dump.getBytes("UTF-8"));
+                } finally {
+                    out.close();
+                }
+            }
+        } catch (Throwable t) {
+            LimeLog.warning("Decoder dump failed: " + t);
+        }
     }
 
     public int initializeDecoder(boolean throwOnCodecError) {
@@ -791,18 +936,28 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
         }
 
-        if (USE_FRAME_RENDER_TIME && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            videoDecoder.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
-                @Override
-                public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
-                    long delta = (renderTimeNanos / 1000000L) - (presentationTimeUs / 1000);
-                    if (delta >= 0 && delta < 1000) {
-                        if (USE_FRAME_RENDER_TIME) {
-                            activeWindowVideoStats.totalTimeMs += delta;
+        // The listener only feeds the render time stats. It runs on MediaCodec's event
+        // handler and does not touch frame presentation. USE_FRAME_RENDER_TIME stays off:
+        // turning it on would change what the total/end-to-end time counts.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                videoDecoder.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
+                    @Override
+                    public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
+                        noteFrameRendered(presentationTimeUs, renderTimeNanos);
+
+                        long delta = (renderTimeNanos / 1000000L) - (presentationTimeUs / 1000);
+                        if (delta >= 0 && delta < 1000) {
+                            if (USE_FRAME_RENDER_TIME) {
+                                activeWindowVideoStats.totalTimeMs += delta;
+                            }
                         }
                     }
-                }
-            }, null);
+                }, null);
+            } catch (Exception e) {
+                // Stats only, carry on without them
+                e.printStackTrace();
+            }
         }
 
         return 0;
@@ -1271,8 +1426,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
                             // Render the latest frame now if frame pacing isn't in balanced mode
                             if (prefs.framePacing != PreferenceConfiguration.FRAME_PACING_BALANCED) {
-                                // Get the last output buffer in the queue
-                                while ((outIndex = videoDecoder.dequeueOutputBuffer(info, getOutputDequeueTimeoutUs())) >= 0) {
+                                // Get the last output buffer in the queue. Don't wait here: a
+                                // timeout would hold the frame we already have for that long on
+                                // every frame (same as upstream Moonlight's min-latency path).
+                                while ((outIndex = videoDecoder.dequeueOutputBuffer(info, 0)) >= 0) {
                                     videoDecoder.releaseOutputBuffer(lastIndex, false);
                                     frameDropped = true; // we're discarding the oldest one
 
@@ -1751,6 +1908,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 }
 
                 float decodeTimeMs = (float)lastTwo.decoderTimeMs / lastTwo.totalFramesReceived;
+                String renderTimeText = takeRenderTimeText();
                 long rttInfo = MoonBridge.getEstimatedRttInfo();
                 StringBuilder sb = new StringBuilder();
                 if(prefs.enablePerfOverlayLite){
@@ -1773,6 +1931,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     sb.append(context.getString(R.string.perf_overlay_lite_net,(int)(rttInfo >> 32)));
                     sb.append(" / ");
                     sb.append(context.getString(R.string.perf_overlay_lite_dectime,decodeTimeMs));
+                    if (renderTimeText != null) {
+                        sb.append(" / render ").append(renderTimeText);
+                    }
                     sb.append("\t");
                     sb.append(context.getString(R.string.perf_overlay_lite_packet_loss) + ": ");
                     sb.append(context.getString(R.string.perf_overlay_lite_netdrops,(float)lastTwo.framesLost / lastTwo.totalFrames * 100));
@@ -1810,6 +1971,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     }
                     sb.append('\n');
                     sb.append(context.getString(R.string.perf_overlay_decoder, decoder)).append('\n');
+                    String dumpSummary = decoderDumpSummary;
+                    if (dumpSummary != null) {
+                        sb.append(dumpSummary).append('\n');
+                    }
                     sb.append(context.getString(R.string.perf_overlay_incomingfps, fps.receivedFps)).append('\n');
                     sb.append(context.getString(R.string.perf_overlay_renderingfps, fps.renderedFps)).append('\n');
                     sb.append(context.getString(R.string.perf_overlay_netdrops,
@@ -1836,6 +2001,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                 (float)lastTwo.totalHostProcessingLatency / 10 / lastTwo.framesWithHostProcessingLatency)).append('\n');
                     }
                     sb.append(context.getString(R.string.perf_overlay_dectime, decodeTimeMs));
+                    if (renderTimeText != null) {
+                        sb.append('\n').append("Render time (decoder out to display): ").append(renderTimeText);
+                    }
                 }
                 String fullLog = sb.toString();
                 if(prefs.enablePerfOverlay) {
@@ -2370,20 +2538,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         }
     }
 
-
-    private void applySurfaceFrameRate(android.view.Surface surface, float targetFps) {
-        if (surface == null) return;
-        try {
-            // API 30+ supports Surface.setFrameRate; for older, attempt View-based call elsewhere.
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                surface.setFrameRate(targetFps,
-                        android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
-                LimeLog.info("Applied Surface frame rate: " + targetFps + " Hz");
-            }
-        } catch (Throwable t) {
-            // best-effort
-        }
-    }
 
 
 
