@@ -39,6 +39,7 @@ import android.net.TrafficStats;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.PerformanceHintManager;
 import android.os.Process;
 import android.os.SystemClock;
 import android.util.Range;
@@ -218,6 +219,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
         }
         if (enqNs != null) {
+            PerfHint hint = perfHint;
+            if (hint != null && nowNs > enqNs) {
+                hint.reportActualWorkDuration(nowNs - enqNs);
+            }
             long decMs = (nowNs - enqNs) / 1_000_000L;
             if (decMs >= 0 && decMs < 1000) {
                 activeWindowVideoStats.decoderTimeMs += decMs;
@@ -1380,6 +1385,58 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         });
     }
 
+    // ADPF performance hint session for the renderer thread (Android 12+). The system gets
+    // the frame interval as the target and each frame's decode time as the actual work, and
+    // can raise CPU frequency when frames start to run late. Same approach as Moonlight V+
+    // (qiin2333/moonlight-vplus, PerformanceBoostManager.kt, GPL-3.0).
+    // Kept in its own class so devices below API 31 never load PerformanceHintManager.
+    @TargetApi(Build.VERSION_CODES.S)
+    private static final class PerfHint {
+        private final PerformanceHintManager.Session session;
+
+        private PerfHint(PerformanceHintManager.Session session) {
+            this.session = session;
+        }
+
+        // Call on the thread the session is for. Returns null when hints are not supported.
+        static PerfHint createForCurrentThread(Context context, long targetDurationNs) {
+            try {
+                PerformanceHintManager manager = (PerformanceHintManager) context.getSystemService(Context.PERFORMANCE_HINT_SERVICE);
+                if (manager == null) {
+                    return null;
+                }
+                PerformanceHintManager.Session session = manager.createHintSession(new int[] { Process.myTid() }, targetDurationNs);
+                if (session == null) {
+                    return null;
+                }
+                if (Build.VERSION.SDK_INT >= 35) {
+                    // Android 15+: say outright that this session is not for saving power
+                    session.setPreferPowerEfficiency(false);
+                }
+                LimeLog.info("Performance hint session created, target " + targetDurationNs + " ns");
+                return new PerfHint(session);
+            } catch (Exception e) {
+                LimeLog.warning("Performance hint session unavailable: " + e);
+                return null;
+            }
+        }
+
+        void reportActualWorkDuration(long durationNs) {
+            try {
+                session.reportActualWorkDuration(durationNs);
+            } catch (Exception ignored) {}
+        }
+
+        void close() {
+            try {
+                session.close();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    // Written by the renderer thread when it starts, closed in stop() after that thread ends
+    private volatile PerfHint perfHint;
+
     private void startRendererThread()
     {
         rendererThread = new Thread() {
@@ -1403,6 +1460,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 // Stream cadence (targetFps set in setup(...))
                 final int tfps = (targetFps > 0 ? targetFps : 60);
                 final long streamPeriodNs = (long) (1_000_000_000L / Math.max(1f, exactFrameRate));
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && context != null) {
+                    perfHint = PerfHint.createForCurrentThread(context, streamPeriodNs);
+                }
 
 
                 // Adaptive period selection to avoid added latency on high-refresh devices
@@ -1808,6 +1869,14 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             // handle that here, we will re-interrupt the thread to set the interrupt
             // status back to true.
             Thread.currentThread().interrupt();
+        }
+
+        // If the join above was interrupted the thread may still report to the session,
+        // so only close it once the thread is gone. An unclosed session is closed by GC.
+        PerfHint hint = perfHint;
+        perfHint = null;
+        if (hint != null && !rendererThread.isAlive()) {
+            hint.close();
         }
     }
 
