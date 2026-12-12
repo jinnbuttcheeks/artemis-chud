@@ -1664,7 +1664,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
         };
         rendererThread.setName("Video - Renderer (MediaCodec)");
-        rendererThread.setPriority(Thread.NORM_PRIORITY + 2);
+        // No Thread.setPriority() here: run() sets THREAD_PRIORITY_URGENT_DISPLAY, which is
+        // higher than NORM_PRIORITY + 2, and nothing should compete with it.
         rendererThread.start();
     }
     private boolean fetchNextInputBuffer() {
