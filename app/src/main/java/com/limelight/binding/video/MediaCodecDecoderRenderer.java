@@ -143,6 +143,61 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return String.format("p50 %.1f ms / p95 %.1f ms", p50Ms, p95Ms);
     }
 
+    // Present-interval (judder) histogram for the overlay: how many display refreshes passed
+    // between two frames MediaCodec reported as rendered. Idea ported from Moonlight V+
+    // (qiin2333/moonlight-vplus, FramePacingController.kt PresentStats, GPL-3.0), which
+    // logs the same histogram to logcat in debug builds.
+    // Buckets: [0] = under half a refresh apart (one of the two was never seen),
+    // [1] = one refresh apart, [2] = two or more.
+    private final int[] pacingBuckets = new int[3]; // guarded by renderTimeLock
+    private long pacingLastRenderNs; // OnFrameRenderedListener thread only
+    private volatile long pacingRefreshNs; // 0 until the overlay has read the display rate
+
+    // OnFrameRenderedListener side
+    private void notePresentInterval(long renderTimeNanos) {
+        long refreshNs = pacingRefreshNs;
+        long lastNs = pacingLastRenderNs;
+        pacingLastRenderNs = renderTimeNanos;
+        if (refreshNs <= 0 || lastNs == 0) {
+            return;
+        }
+        long refreshes = Math.round((double) (renderTimeNanos - lastNs) / refreshNs);
+        if (refreshes < 0 || refreshes > 8) {
+            // Out of order, or a pause in the stream. Not pacing.
+            return;
+        }
+        synchronized (renderTimeLock) {
+            pacingBuckets[(int) Math.min(refreshes, 2)]++;
+        }
+    }
+
+    // Returns e.g. "97.8% 1x | 1.5% 2x+ | 0.7% 0x" for the frames rendered since the last
+    // call, or null when there were none. Called about once a second for the overlay.
+    private String takePacingText() {
+        // Read the display rate here and not per frame. It can change after the stream starts.
+        try {
+            android.view.Display d = ((android.view.WindowManager) context.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay();
+            float hz = d.getRefreshRate();
+            if (hz > 0) {
+                pacingRefreshNs = (long) (1_000_000_000L / hz);
+            }
+        } catch (Exception ignored) {}
+
+        int zero, one, more;
+        synchronized (renderTimeLock) {
+            zero = pacingBuckets[0];
+            one = pacingBuckets[1];
+            more = pacingBuckets[2];
+            pacingBuckets[0] = pacingBuckets[1] = pacingBuckets[2] = 0;
+        }
+        float total = zero + one + more;
+        if (total == 0) {
+            return null;
+        }
+        return String.format("%.1f%% 1x | %.1f%% 2x+ | %.1f%% 0x",
+                one * 100 / total, more * 100 / total, zero * 100 / total);
+    }
+
     // Update stats using real decode time: enqueue->dequeue, instead of uptime - PTS
     private void updateDecodeLatencyStats(long presentationTimeUs) {
         final long nowNs = System.nanoTime();
@@ -945,6 +1000,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     @Override
                     public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
                         noteFrameRendered(presentationTimeUs, renderTimeNanos);
+                        notePresentInterval(renderTimeNanos);
 
                         long delta = (renderTimeNanos / 1000000L) - (presentationTimeUs / 1000);
                         if (delta >= 0 && delta < 1000) {
@@ -1909,6 +1965,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
                 float decodeTimeMs = (float)lastTwo.decoderTimeMs / lastTwo.totalFramesReceived;
                 String renderTimeText = takeRenderTimeText();
+                String pacingText = takePacingText();
                 long rttInfo = MoonBridge.getEstimatedRttInfo();
                 StringBuilder sb = new StringBuilder();
                 if(prefs.enablePerfOverlayLite){
@@ -1933,6 +1990,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     sb.append(context.getString(R.string.perf_overlay_lite_dectime,decodeTimeMs));
                     if (renderTimeText != null) {
                         sb.append(" / render ").append(renderTimeText);
+                    }
+                    if (pacingText != null) {
+                        sb.append(" / pacing ").append(pacingText);
                     }
                     sb.append("\t");
                     sb.append(context.getString(R.string.perf_overlay_lite_packet_loss) + ": ");
@@ -2003,6 +2063,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     sb.append(context.getString(R.string.perf_overlay_dectime, decodeTimeMs));
                     if (renderTimeText != null) {
                         sb.append('\n').append("Render time (decoder out to display): ").append(renderTimeText);
+                    }
+                    if (pacingText != null) {
+                        sb.append('\n').append("Pacing (refreshes per frame): ").append(pacingText);
                     }
                 }
                 String fullLog = sb.toString();
