@@ -552,6 +552,15 @@ public class MediaCodecHelper {
 
         boolean setNewOption = false;
 
+        // artemis-chud: try 1 is try 0 again without the vendor.* keys, so a decoder that
+        // rejects a vendor key still gets KEY_LOW_LATENCY. Before this, the first fallback
+        // dropped KEY_LOW_LATENCY and kept the vendor keys. Tries 2 and up are the old
+        // tries 1 and up, unchanged.
+        boolean skipVendorKeys = (tryNumber == 1);
+        if (tryNumber >= 1) {
+            tryNumber--;
+        }
+
         // artemis-chud: MediaTek decoder that reports FEATURE_LowLatency, Ultra Low Latency
         // off. It used to get KEY_LOW_LATENCY alone; it now also gets vdec-lowlatency,
         // realtime priority and the vendor keys it advertises. Max operating rate stays off
@@ -632,7 +641,7 @@ public class MediaCodecHelper {
         //
         // MediaCodec vendor extension support was introduced in Android 8.0:
         // https://cs.android.com/android/_/android/platform/frameworks/av/+/01c10f8cdcd58d1e7025f426a72e6e75ba5d7fc2
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !skipVendorKeys) {
             // Try vendor-specific low latency options
             //
             // NOTE: Update knownVendorLowLatencyOptions if you modify this code!
