@@ -2358,8 +2358,10 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             return;
         }
 
-        // Report rate is restricted to <= 200 Hz without the HIGH_SAMPLING_RATE_SENSORS permission
-        reportRateHz = (short) Math.min(200, reportRateHz);
+        // artemis-chud: the manifest declares HIGH_SAMPLING_RATE_SENSORS, so gyro is no longer
+        // held to 200 Hz. 500 Hz caps how many (unreliable) motion packets we send; the
+        // sensor itself still tops out at its own fastest rate. Accel stays at 200 Hz.
+        reportRateHz = (short) Math.min(motionType == MoonBridge.LI_MOTION_TYPE_GYRO ? 500 : 200, reportRateHz);
 
         for (int i = 0; i < inputDeviceContexts.size() + usbDeviceContexts.size(); i++) {
             InputDeviceContext deviceContext;
