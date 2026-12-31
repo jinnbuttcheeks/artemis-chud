@@ -255,14 +255,28 @@ public final class ChudUpdater {
     }
 
     private static void openInstallSettings(Activity activity) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return;
+        }
+        // Not every device has every settings screen: some Android TV and Google TV builds
+        // lack the per-app page or the security page. Try each in turn, and if none opens,
+        // tell the user where to find the switch instead of crashing.
+        Intent[] screens = {
+                new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + activity.getPackageName())),
+                new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
+                new Intent(Settings.ACTION_SECURITY_SETTINGS),
+                new Intent(Settings.ACTION_SETTINGS),
+        };
+        for (Intent screen : screens) {
             try {
-                activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + activity.getPackageName())));
+                activity.startActivity(screen);
+                return;
             } catch (Exception e) {
-                activity.startActivity(new Intent(Settings.ACTION_SECURITY_SETTINGS));
+                LimeLog.warning("Couldn't open " + screen.getAction() + ": " + e);
             }
         }
+        Toast.makeText(activity, R.string.chud_update_allow_manual, Toast.LENGTH_LONG).show();
     }
 
     private static void verifyPackage(Context context, File apk) throws IOException {

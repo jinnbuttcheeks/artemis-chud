@@ -769,5 +769,6 @@
     <string name="chud_update_allow_title">Allow app installs</string>
     <string name="chud_update_allow_message">Android needs your permission for Artemis Chud to install its own updates. Open the setting, turn on \"Allow from this source\", come back and tap Install.</string>
     <string name="chud_update_allow_open">Open setting</string>
+    <string name="chud_update_allow_manual">Couldn\'t open the setting. In Settings, find \"Install unknown apps\" (on a TV: Apps, then Security &amp; restrictions, then Unknown sources) and allow Artemis Chud.</string>
     <string name="chud_update_allow_still_off">Installs from Artemis Chud are still off</string>
 </resources>

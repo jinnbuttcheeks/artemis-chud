@@ -105,7 +105,7 @@ jobs:
           TAG: ${{ steps.collect.outputs.tag }}
         run: |
           set -euo pipefail
-          notes="Not phone-tested. Built from ${GITHUB_SHA} (${GITHUB_REF_NAME}). Phones: use the arm64-v8a APK. Installs beside stock Artemis (app ID com.limelight.chud)."
+          notes="Not phone-tested. Built from ${GITHUB_SHA} (${GITHUB_REF_NAME}). Phones and tablets: use the arm64-v8a APK. Google TV and Android TV: most streaming sticks and boxes need the armeabi-v7a APK, NVIDIA Shield uses arm64-v8a. Installs beside stock Artemis (app ID com.limelight.chud)."
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             # An annotated tag's message becomes the notes the in-app updater shows.
             git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
